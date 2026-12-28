@@ -1,0 +1,408 @@
+//! Deterministic `.pak` archive writer supporting custom private formats, payload alignment,
+//! seekable transforms, disk files, and in-memory buffers.
+
+use std::{
+    collections::HashSet,
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{fs::File, path::Path};
+
+#[cfg(feature = "deflate")]
+use compress::{Compression as DeflateLevel, read::DeflateEncoder};
+
+use crate::{
+    error::{Error, Result},
+    format::{
+        CONTAINER_VERSION, Compression, EntryOptions, HEADER_FLAG_TRANSFORMED, HEADER_SIZE,
+        PakEntry, PakFormat, Transform, validate_path,
+    },
+};
+
+/// Streaming, deterministic `.pak` archive writer.
+///
+/// Entries are streamed sequentially to the underlying `Write + Seek` destination while their
+/// offsets, sizes, and CRC-32 checksums are recorded in memory. Calling [`PakWriter::finish`]
+/// writes the sorted central directory at the end of the archive and patches the 32-byte header.
+///
+/// # Example
+/// ```fero
+/// use pak::{EntryOptions, PakArchive, PakFormat, PakWriter};
+///
+/// let fmt = PakFormat::new([b'D', b'E', b'M', b'O', b'P', b'A', b'K', 1]).with_alignment(16);
+/// let mut w = PakWriter::in_memory_with_format(fmt);
+/// w.add_bytes("data/rules.json5", b"{ speed: 1.5 }").unwrap();
+/// w.add_with_options("audio/bgm.qoa", b"qoaf_data", EntryOptions::stored())
+///     .unwrap();
+/// let bytes = w.finish_bytes().unwrap();
+///
+/// let archive = PakArchive::from_bytes_with_format(bytes, fmt).unwrap();
+/// assert_eq!(archive.len(), 2);
+/// assert_eq!(archive.entry("audio/bgm.qoa").unwrap().offset() % 16, 0);
+/// ```
+pub struct PakWriter<W: Write + Seek> {
+    out: W,
+    format: PakFormat,
+    transform: Option<Arc<dyn Transform>>,
+    base_pos: u64,
+    cursor_rel: u64,
+    entries: Vec<PakEntry>,
+    seen: HashSet<String>,
+}
+
+impl PakWriter<Cursor<Vec<u8>>> {
+    /// Creates an in-memory `.pak` writer using [`PakFormat::default`].
+    pub fn in_memory() -> PakWriter<Cursor<Vec<u8>>> {
+        PakWriter::in_memory_with_format(PakFormat::default())
+    }
+
+    /// Creates an in-memory `.pak` writer with a custom [`PakFormat`].
+    pub fn in_memory_with_format(format: PakFormat) -> PakWriter<Cursor<Vec<u8>>> {
+        PakWriter::with_format(Cursor::new(Vec::new()), format)
+            .expect("writing 32-byte header to in-memory Cursor never fails")
+    }
+
+    /// Finalizes the archive and returns the complete `.pak` byte buffer.
+    pub fn finish_bytes(self) -> Result<Vec<u8>> {
+        let cursor = self.finish()?;
+        Ok(cursor.into_inner())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PakWriter<File> {
+    /// Creates a new `.pak` file on disk using [`PakFormat::default`].
+    pub fn create<P: AsRef<Path>>(path: P) -> Result<PakWriter<File>> {
+        PakWriter::create_with_format(path, PakFormat::default())
+    }
+
+    /// Creates a new `.pak` file on disk with a custom [`PakFormat`].
+    pub fn create_with_format<P: AsRef<Path>>(
+        path: P,
+        format: PakFormat,
+    ) -> Result<PakWriter<File>> {
+        let file = File::create(path)?;
+        PakWriter::with_format(file, format)
+    }
+}
+
+impl<W: Write + Seek> PakWriter<W> {
+    /// Creates a `.pak` writer over any `Write + Seek` sink using [`PakFormat::default`].
+    pub fn new(writer: W) -> Result<PakWriter<W>> {
+        PakWriter::with_format(writer, PakFormat::default())
+    }
+
+    /// Creates a `.pak` writer over any `Write + Seek` sink with a custom [`PakFormat`].
+    pub fn with_format(mut writer: W, format: PakFormat) -> Result<PakWriter<W>> {
+        let base_pos = writer.seek(SeekFrom::Current(0))?;
+        let header = [0u8; 32];
+        writer.write_all(&header)?;
+        Ok(PakWriter {
+            out: writer,
+            format,
+            transform: None,
+            base_pos,
+            cursor_rel: HEADER_SIZE,
+            entries: Vec::new(),
+            seen: HashSet::new(),
+        })
+    }
+
+    /// Attaches a seekable [`Transform`] to encode entry payloads and the central directory.
+    ///
+    /// Must be called before adding any entries.
+    ///
+    /// # Panics
+    /// Panics if called after entries have already been written.
+    pub fn with_transform<T: Transform + 'static>(mut self, transform: T) -> PakWriter<W> {
+        assert!(
+            self.entries.is_empty(),
+            "pak: with_transform must be called before adding entries"
+        );
+        let xf: Arc<dyn Transform> = Arc::new(transform);
+        self.transform = Some(xf);
+        self
+    }
+
+    /// Attaches a shared [`Transform`] handle to encode entry payloads and the central directory.
+    ///
+    /// # Panics
+    /// Panics if called after entries have already been written.
+    pub fn with_shared_transform(mut self, transform: Arc<dyn Transform>) -> PakWriter<W> {
+        assert!(
+            self.entries.is_empty(),
+            "pak: with_shared_transform must be called before adding entries"
+        );
+        self.transform = Some(transform);
+        self
+    }
+
+    /// Adds a byte slice using default compression (DEFLATE when the `deflate` feature is enabled
+    /// and compression reduces size, otherwise `Compression::Store`).
+    pub fn add_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let normalized = validate_path(path)?;
+        if !self.seen.insert(normalized.clone()) {
+            return Err(Error::DuplicateEntry(normalized));
+        }
+
+        let crc = crc32::hash(data);
+        let raw_len = data.len() as u64;
+        self.pad_to_alignment()?;
+        let offset = self.cursor_rel;
+
+        let (comp, mut payload) = encode_auto(data)?;
+        if let Some(ref xf) = self.transform {
+            xf.encode(offset, &mut payload);
+        }
+        self.out.write_all(&payload)?;
+        let stored_len = payload.len() as u64;
+        self.cursor_rel = self
+            .cursor_rel
+            .checked_add(stored_len)
+            .ok_or_else(|| Error::LimitExceeded("archive byte offset overflow".to_string()))?;
+
+        self.entries.push(PakEntry {
+            path: normalized,
+            compression: comp,
+            kind: 0,
+            flags: 0,
+            offset,
+            stored_len,
+            raw_len,
+            crc32: crc,
+        });
+        Ok(())
+    }
+
+    /// Adds an uncompressed (`Compression::Store`) byte slice with `kind = 0` and `flags = 0`.
+    pub fn add_stored(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.add_with_options(path, data, EntryOptions::stored())
+    }
+
+    /// Adds a byte slice with explicit compression, `kind`, and `flags` metadata.
+    pub fn add_with_options(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        options: EntryOptions,
+    ) -> Result<()> {
+        let normalized = validate_path(path)?;
+        if !self.seen.insert(normalized.clone()) {
+            return Err(Error::DuplicateEntry(normalized));
+        }
+
+        let crc = crc32::hash(data);
+        let raw_len = data.len() as u64;
+        self.pad_to_alignment()?;
+        let offset = self.cursor_rel;
+
+        let mut payload = match options.compression() {
+            Compression::Store => data.to_vec(),
+            Compression::Deflate => deflate_bytes_checked(&normalized, data)?,
+        };
+        if let Some(ref xf) = self.transform {
+            xf.encode(offset, &mut payload);
+        }
+        self.out.write_all(&payload)?;
+        let stored_len = payload.len() as u64;
+
+        self.cursor_rel = self
+            .cursor_rel
+            .checked_add(stored_len)
+            .ok_or_else(|| Error::LimitExceeded("archive byte offset overflow".to_string()))?;
+
+        self.entries.push(PakEntry {
+            path: normalized,
+            compression: options.compression(),
+            kind: options.kind(),
+            flags: options.flags(),
+            offset,
+            stored_len,
+            raw_len,
+            crc32: crc,
+        });
+        Ok(())
+    }
+
+    /// Streams an entry from any `std::io::Read` source into the archive.
+    ///
+    /// For `Compression::Store`, data is copied in 16 KiB chunks directly to the output sink
+    /// while computing CRC-32 and applying any configured [`Transform`] incrementally, avoiding
+    /// loading large media files into RAM.
+    pub fn add_reader<R: Read>(
+        &mut self,
+        path: &str,
+        reader: &mut R,
+        options: EntryOptions,
+    ) -> Result<()> {
+        match options.compression() {
+            Compression::Store => {
+                let normalized = validate_path(path)?;
+                if !self.seen.insert(normalized.clone()) {
+                    return Err(Error::DuplicateEntry(normalized));
+                }
+                self.pad_to_alignment()?;
+                let offset = self.cursor_rel;
+                let mut hasher = crc32::Hasher::new();
+                let mut total: u64 = 0;
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let n = reader.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    let chunk = &mut buf[..n];
+                    hasher.update(chunk);
+                    if let Some(ref xf) = self.transform {
+                        xf.encode(offset + total, chunk);
+                    }
+                    self.out.write_all(chunk)?;
+                    total = total
+                        .checked_add(n as u64)
+                        .ok_or_else(|| Error::LimitExceeded("entry size overflow".to_string()))?;
+                }
+                self.cursor_rel = self.cursor_rel.checked_add(total).ok_or_else(|| {
+                    Error::LimitExceeded("archive byte offset overflow".to_string())
+                })?;
+                self.entries.push(PakEntry {
+                    path: normalized,
+                    compression: Compression::Store,
+                    kind: options.kind(),
+                    flags: options.flags(),
+                    offset,
+                    stored_len: total,
+                    raw_len: total,
+                    crc32: hasher.finalize(),
+                });
+                Ok(())
+            }
+            Compression::Deflate => {
+                let mut raw = Vec::new();
+                reader.read_to_end(&mut raw)?;
+                self.add_with_options(path, &raw, options)
+            }
+        }
+    }
+
+    /// Writes the sorted central directory, patches the 32-byte header, flushes, and returns the
+    /// underlying sink.
+    pub fn finish(mut self) -> Result<W> {
+        if self.entries.len() > (u32::MAX as usize) {
+            return Err(Error::LimitExceeded(
+                "entry count exceeds u32::MAX".to_string(),
+            ));
+        }
+
+        self.entries.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let mut index = Vec::with_capacity(12 + self.entries.len() * 48);
+        index.extend_from_slice(&CONTAINER_VERSION.to_le_bytes());
+        index.extend_from_slice(&0u16.to_le_bytes());
+        index.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+
+        for entry in &self.entries {
+            let path_bytes = entry.path.as_bytes();
+            index.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+            index.extend_from_slice(path_bytes);
+            index.push(entry.compression.to_byte());
+            index.push(entry.kind);
+            index.extend_from_slice(&entry.flags.to_le_bytes());
+            index.extend_from_slice(&entry.offset.to_le_bytes());
+            index.extend_from_slice(&entry.stored_len.to_le_bytes());
+            index.extend_from_slice(&entry.raw_len.to_le_bytes());
+            index.extend_from_slice(&entry.crc32.to_le_bytes());
+        }
+
+        let index_crc = crc32::hash(&index);
+        index.extend_from_slice(&index_crc.to_le_bytes());
+
+        let index_offset = self.cursor_rel;
+        let index_size = index.len() as u64;
+        if let Some(ref xf) = self.transform {
+            xf.encode(index_offset, &mut index);
+        }
+        self.out.write_all(&index)?;
+
+        let header_flags = if self.transform.is_some() {
+            HEADER_FLAG_TRANSFORMED
+        } else {
+            0u32
+        };
+
+        let mut header = [0u8; 32];
+        header[..8].copy_from_slice(&self.format.magic());
+        header[8..10].copy_from_slice(&CONTAINER_VERSION.to_le_bytes());
+        header[10..12].copy_from_slice(&self.format.user_version().to_le_bytes());
+        header[12..16].copy_from_slice(&header_flags.to_le_bytes());
+        header[16..24].copy_from_slice(&index_offset.to_le_bytes());
+        header[24..32].copy_from_slice(&index_size.to_le_bytes());
+
+        self.out.seek(SeekFrom::Start(self.base_pos))?;
+        self.out.write_all(&header)?;
+        self.out
+            .seek(SeekFrom::Start(self.base_pos + index_offset + index_size))?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+
+    fn pad_to_alignment(&mut self) -> Result<()> {
+        let align = self.format.alignment() as u64;
+        if align <= 1 {
+            return Ok(());
+        }
+        let rem = self.cursor_rel % align;
+        if rem == 0 {
+            return Ok(());
+        }
+        let pad = (align - rem) as usize;
+        let zeros = [0u8; 256];
+        let mut left = pad;
+        while left > 0 {
+            let step = left.min(zeros.len());
+            self.out.write_all(&zeros[..step])?;
+            left -= step;
+        }
+        self.cursor_rel = self
+            .cursor_rel
+            .checked_add(pad as u64)
+            .ok_or_else(|| Error::LimitExceeded("archive byte offset overflow".to_string()))?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "deflate")]
+fn encode_auto(data: &[u8]) -> Result<(Compression, Vec<u8>)> {
+    let compressed = deflate_slice(data)?;
+    if compressed.len() < data.len() {
+        Ok((Compression::Deflate, compressed))
+    } else {
+        Ok((Compression::Store, data.to_vec()))
+    }
+}
+
+#[cfg(not(feature = "deflate"))]
+fn encode_auto(data: &[u8]) -> Result<(Compression, Vec<u8>)> {
+    Ok((Compression::Store, data.to_vec()))
+}
+
+#[cfg(feature = "deflate")]
+fn deflate_slice(data: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = DeflateEncoder::new(data, DeflateLevel::default());
+    let mut out = Vec::new();
+    enc.read_to_end(&mut out)?;
+    Ok(out)
+}
+
+#[cfg(feature = "deflate")]
+fn deflate_bytes_checked(_name: &str, data: &[u8]) -> Result<Vec<u8>> {
+    deflate_slice(data)
+}
+
+#[cfg(not(feature = "deflate"))]
+fn deflate_bytes_checked(name: &str, _data: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::UnsupportedCompression {
+        name: name.to_string(),
+        method: crate::format::COMP_DEFLATE,
+    })
+}

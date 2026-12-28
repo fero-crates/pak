@@ -1,0 +1,221 @@
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
+use pak::{Compression, EntryOptions, Error, PakArchive, PakFormat, PakSet, PakWriter, XorTransform};
+
+#[test]
+fn private_format_alignment_transform_and_disk_streaming() {
+    let fmt = PakFormat::new([b'S', b'B', b'P', b'A', b'K', b'0', b'1', 0])
+        .with_user_version(3)
+        .with_alignment(64);
+    let cipher = XorTransform::new(b"starlight-bastion-private-key");
+    let tmp = std::env::temp_dir().join("fero_pak_custom_format_test.sbpak");
+
+    let cfg_body = "{ speed: 2.5, difficulty: 'standard' }\n".repeat(40);
+    let audio_body = b"qoaf\x00\x01\x02\x03_SIMULATED_STREAMING_BGM_PAYLOAD_0123456789ABCDEF";
+    let sprite_body: Vec<u8> = (0u8..=255u8).cycle().take(4096).collect();
+
+    {
+        let mut w = PakWriter::create_with_format(&tmp, fmt)
+            .unwrap()
+            .with_transform(cipher);
+        w.add_bytes("data/buildings.json5", cfg_body.as_bytes())
+            .unwrap();
+        w.add_with_options(
+            "sprites/turret_gauss.rgba",
+            &sprite_body,
+            EntryOptions::default().with_kind(1).with_flags(0x0010),
+        )
+        .unwrap();
+        let mut audio_cursor = Cursor::new(audio_body);
+        w.add_reader(
+            "audio/bgm_title.qoa",
+            &mut audio_cursor,
+            EntryOptions::stored().with_kind(2),
+        )
+        .unwrap();
+        w.add_stored("sprites/anim/bug_sheet.rgba", b"ANIM_FRAMES_DATA")
+            .unwrap();
+        w.finish().unwrap();
+    }
+
+    // Raw file bytes on disk must NOT contain plaintext strings (neither paths nor payloads!)
+    let raw_disk = std::fs::read(&tmp).unwrap();
+    assert!(!raw_disk.windows(4).any(|w| w == b"qoaf"));
+    assert!(!raw_disk.windows(9).any(|w| w == b"buildings"));
+
+    // Wrong magic, wrong user_version, missing transform, or wrong key must all fail cleanly
+    assert!(matches!(PakArchive::open(&tmp), Err(Error::InvalidMagic)));
+    assert!(matches!(
+        PakArchive::open_with_transform(&tmp, fmt.with_user_version(9), cipher),
+        Err(Error::VersionMismatch {
+            expected: 9,
+            actual: 3
+        })
+    ));
+    assert!(matches!(
+        PakArchive::open_with_format(&tmp, fmt),
+        Err(Error::TransformMismatch { expected: true })
+    ));
+    assert!(matches!(
+        PakArchive::open_with_transform(&tmp, fmt, XorTransform::new(b"wrong-key")),
+        Err(Error::CrcMismatch { .. })
+    ));
+
+    let archive = PakArchive::open_with_transform(&tmp, fmt, cipher).unwrap();
+    assert_eq!(archive.len(), 4);
+    assert!(archive.is_transformed());
+    assert_eq!(archive.format(), fmt);
+    assert_eq!(archive.file_path(), Some(tmp.as_path()));
+
+    // Verify 64-byte payload alignment on every entry
+    for e in archive.entries() {
+        assert_eq!(e.offset() % 64, 0, "entry {} not 64-byte aligned", e.path());
+    }
+
+    // Virtual directory queries
+    let all_sprites: Vec<&str> = archive
+        .entries_in("sprites/")
+        .iter()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(
+        all_sprites,
+        vec!["sprites/anim/bug_sheet.rgba", "sprites/turret_gauss.rgba"]
+    );
+    let direct_sprites: Vec<&str> = archive
+        .direct_entries_in("sprites")
+        .iter()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(direct_sprites, vec!["sprites/turret_gauss.rgba"]);
+
+    // Full reads + metadata
+    let spr_meta = archive.entry("sprites/turret_gauss.rgba").unwrap();
+    assert_eq!(spr_meta.kind(), 1);
+    assert_eq!(spr_meta.flags(), 0x0010);
+    assert_eq!(
+        archive.read("sprites/turret_gauss.rgba").unwrap(),
+        sprite_body
+    );
+    assert_eq!(
+        archive.read_string("data/buildings.json5").unwrap(),
+        cfg_body
+    );
+
+    // Zero-copy transformed disk stream supports arbitrary Seek + Read!
+    let mut stream = archive.open_stream("audio/bgm_title.qoa").unwrap();
+    assert_eq!(stream.len(), audio_body.len() as u64);
+    let mut head = [0u8; 4];
+    stream.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"qoaf");
+
+    // Seek to arbitrary unaligned offset (13) and verify decoded bytes match
+    stream.seek(SeekFrom::Start(13)).unwrap();
+    let mut mid = [0u8; 9];
+    stream.read_exact(&mut mid).unwrap();
+    assert_eq!(&mid, &audio_body[13..22]);
+
+    // Seek relative to end
+    let pos = stream.seek(SeekFrom::End(-6)).unwrap();
+    assert_eq!(pos, (audio_body.len() - 6) as u64);
+    let mut tail = Vec::new();
+    stream.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, b"ABCDEF");
+    assert!(stream.seek(SeekFrom::Start(0)).is_ok());
+    assert!(stream.seek(SeekFrom::Current(-1)).is_err());
+
+    archive.verify_all().unwrap();
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn pak_set_overlays_priority_and_directory_dedup() {
+    let mut base_w = PakWriter::in_memory();
+    base_w
+        .add_bytes("data/balance.json5", b"{ hp: 100 }")
+        .unwrap();
+    base_w
+        .add_bytes("data/items.json5", b"{ count: 10 }")
+        .unwrap();
+    base_w.add_stored("audio/title.qoa", b"BASE_AUDIO").unwrap();
+
+    let mut patch_w = PakWriter::in_memory();
+    patch_w
+        .add_bytes("data/balance.json5", b"{ hp: 175 }")
+        .unwrap();
+    patch_w
+        .add_bytes("data/dlc.json5", b"{ dlc: true }")
+        .unwrap();
+    patch_w
+        .add_stored("audio/title.qoa", b"PATCH_AUDIO")
+        .unwrap();
+
+    let mut set = PakSet::new();
+    set.mount(PakArchive::from_bytes(base_w.finish_bytes().unwrap()).unwrap());
+    set.mount(PakArchive::from_bytes(patch_w.finish_bytes().unwrap()).unwrap());
+
+    assert_eq!(set.archive_count(), 2);
+    assert!(set.contains("data/items.json5"));
+    assert_eq!(set.read_string("data/balance.json5").unwrap(), "{ hp: 175 }");
+    assert_eq!(set.read_string("data/items.json5").unwrap(), "{ count: 10 }");
+    assert_eq!(set.read_string("data/dlc.json5").unwrap(), "{ dlc: true }");
+
+    let mut s = set.open_stream("audio/title.qoa").unwrap();
+    let mut audio = String::new();
+    s.read_to_string(&mut audio).unwrap();
+    assert_eq!(audio, "PATCH_AUDIO");
+
+    let data_paths: Vec<&str> = set.entries_in("data").iter().map(|e| e.path()).collect();
+    assert_eq!(
+        data_paths,
+        vec!["data/balance.json5", "data/dlc.json5", "data/items.json5"]
+    );
+}
+
+#[test]
+fn duplicate_paths_missing_entries_and_payload_corruption() {
+    let mut w = PakWriter::in_memory();
+    w.add_stored("mod.json5", b"{ id: 'base' }").unwrap();
+    assert!(matches!(
+        w.add_stored("mod.json5", b"dup"),
+        Err(Error::DuplicateEntry(_))
+    ));
+    let mut bytes = w.finish_bytes().unwrap();
+
+    let archive = PakArchive::from_bytes(bytes.clone()).unwrap();
+    assert!(matches!(
+        archive.read("does/not/exist"),
+        Err(Error::EntryNotFound(_))
+    ));
+
+    let entry_off = archive.entry("mod.json5").unwrap().offset() as usize;
+    bytes[entry_off] ^= 0x55;
+    let corrupted = PakArchive::from_bytes(bytes).unwrap();
+    assert!(matches!(
+        corrupted.read("mod.json5"),
+        Err(Error::CrcMismatch { .. })
+    ));
+}
+
+#[cfg(feature = "deflate")]
+#[test]
+fn deflate_actually_compresses_repetitive_data() {
+    let raw = b"Starlight Bastion building config entry\n".repeat(200);
+    let mut w = PakWriter::in_memory();
+    w.add_bytes("data/large.json5", &raw).unwrap();
+    let bytes = w.finish_bytes().unwrap();
+
+    let archive = PakArchive::from_bytes(bytes).unwrap();
+    let entry = archive.entry("data/large.json5").unwrap();
+    assert_eq!(entry.compression(), Compression::Deflate);
+    assert!(entry.stored_len() < entry.raw_len() / 5);
+    assert_eq!(archive.read("data/large.json5").unwrap(), raw);
+}
+
+#[cfg(not(feature = "deflate"))]
+#[test]
+fn deflate_returns_unsupported_when_feature_disabled() {
+    let mut w = PakWriter::in_memory();
+    let res = w.add_with_options("a.txt", b"hello", EntryOptions::deflated());
+    assert!(matches!(res, Err(Error::UnsupportedCompression { .. })));
+}

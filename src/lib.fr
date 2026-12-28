@@ -1,0 +1,131 @@
+//! Customizable binary asset pack (`.pak`) archive engine with private format headers,
+//! O(1) central directory lookup, seekable stream transforms, multi-pack overlays, and zero-copy
+//! streaming `Read + Seek`.
+//!
+//! Designed for games and desktop applications that want their own private binary asset format
+//! (custom 8-byte magic, user format version, payload alignment, per-entry asset `kind`/`flags`,
+//! and optional stream transforms) without reinventing indexed archive I/O.
+//!
+//! # Quick Start
+//! ```fero
+//! use std::io::{Read, Seek, SeekFrom};
+//!
+//! use pak::{EntryOptions, PakArchive, PakFormat, PakWriter, XorTransform};
+//!
+//! let fmt = PakFormat::new([b'M', b'Y', b'G', b'M', b'P', b'K', b'0', b'1'])
+//!     .with_user_version(2)
+//!     .with_alignment(16);
+//! let cipher = XorTransform::new(b"my-game-pack-key");
+//!
+//! let mut writer = PakWriter::in_memory_with_format(fmt).with_transform(cipher);
+//! writer
+//!     .add_bytes("data/config.json5", b"{ speed: 2 }")
+//!     .unwrap();
+//! writer
+//!     .add_with_options(
+//!         "audio/theme.qoa",
+//!         b"qoaf_stream_bytes",
+//!         EntryOptions::stored(),
+//!     )
+//!     .unwrap();
+//! let pak_bytes = writer.finish_bytes().unwrap();
+//!
+//! let archive = PakArchive::from_bytes_with_transform(pak_bytes, fmt, cipher).unwrap();
+//! assert_eq!(archive.read_string("data/config.json5").unwrap(), "{ speed: 2 }");
+//!
+//! let mut stream = archive.open_stream("audio/theme.qoa").unwrap();
+//! stream.seek(SeekFrom::Start(5)).unwrap();
+//! let mut tail = String::new();
+//! stream.read_to_string(&mut tail).unwrap();
+//! assert_eq!(tail, "stream_bytes");
+//! ```
+//!
+//! # Feature Flags
+//! - `deflate` (default): Enables [`Compression::Deflate`] compression and decompression via
+//!   `compress`. Disable with `default-features = false` for `Store`-only builds.
+
+#![deny(missing_docs)]
+
+mod error;
+mod format;
+mod reader;
+mod writer;
+
+pub use error::{Error, Result};
+pub use format::{
+    Compression, DEFAULT_MAGIC, EntryOptions, PakEntry, PakFormat, Transform, XorTransform,
+};
+pub use reader::{EntryReader, PakArchive, PakSet};
+pub use writer::PakWriter;
+
+/// Curated imports for working with customizable `.pak` asset archives.
+pub mod prelude {
+    pub use crate::{
+        Compression, DEFAULT_MAGIC, EntryOptions, EntryReader, Error, PakArchive, PakEntry,
+        PakFormat, PakSet, PakWriter, Result, Transform, XorTransform,
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_validation_rejects_unsafe_paths() {
+        let bad = [
+            "",
+            "/abs/path",
+            "trailing/",
+            "a//b",
+            ".",
+            "..",
+            "a/../b",
+            "a/./b",
+            "a\\b",
+            "a\0b",
+            "C:foo",
+        ];
+        for p in bad {
+            assert!(
+                matches!(format::validate_path(p), Err(Error::UnsafePath(_))),
+                "expected UnsafePath for {:?}",
+                p
+            );
+        }
+        assert_eq!(
+            format::validate_path("data/buildings.json5").unwrap(),
+            "data/buildings.json5"
+        );
+    }
+
+    #[test]
+    fn xor_transform_matches_regardless_of_chunk_splitting() {
+        let xf = XorTransform::new(b"chunk-test-key");
+        let plain: Vec<u8> = (0u8..=255u8).cycle().take(113).collect();
+        let mut full = plain.clone();
+        xf.encode(103, &mut full);
+
+        // Decode in irregular chunks at matching container offsets
+        let mut chunked = full.clone();
+        let splits = [0usize, 3, 10, 17, 64, 113];
+        for win in splits.windows(2) {
+            let s = win[0];
+            let e = win[1];
+            xf.decode(103 + (s as u64), &mut chunked[s..e]);
+        }
+        assert_eq!(chunked, plain);
+    }
+
+    #[test]
+    fn central_directory_detects_corruption() {
+        let mut w = PakWriter::in_memory();
+        w.add_stored("a.txt", b"hello").unwrap();
+        let mut bytes = w.finish_bytes().unwrap();
+        let last = bytes.len() - 5;
+        bytes[last] ^= 0xFF;
+        assert!(matches!(
+            PakArchive::from_bytes(bytes),
+            Err(Error::CrcMismatch { .. })
+        ));
+    }
+}

@@ -1,0 +1,416 @@
+//! Binary format specification, private format descriptor, seekable stream transforms,
+//! entry metadata, and path validation.
+
+use crate::error::{Error, Result};
+
+/// Default 8-byte magic header (`"FEROPAK\0"`) written at offset 0 of a `.pak` archive.
+pub const DEFAULT_MAGIC: [u8; 8] = [b'F', b'E', b'R', b'O', b'P', b'A', b'K', 0];
+
+pub(crate) const HEADER_SIZE: u64 = 32;
+pub(crate) const CONTAINER_VERSION: u16 = 1;
+pub(crate) const HEADER_FLAG_TRANSFORMED: u32 = 1 << 0;
+pub(crate) const MAX_INDEX_SIZE: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PREALLOC: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_ALIGNMENT: u32 = 65_536;
+
+pub(crate) const COMP_STORE: u8 = 0;
+pub(crate) const COMP_DEFLATE: u8 = 1;
+
+/// Application-level binary format descriptor for a `.pak` archive.
+///
+/// Applications can define a constant `PakFormat` with their own 8-byte magic signature,
+/// `user_version`, and payload alignment so their asset packs use a private, version-checked
+/// format rather than a generic archive header.
+///
+/// # Example
+/// ```fero
+/// use pak::PakFormat;
+///
+/// let fmt = PakFormat::new([b'S', b'B', b'P', b'A', b'K', b'0', b'1', 0])
+///     .with_user_version(3)
+///     .with_alignment(16);
+/// assert_eq!(fmt.user_version(), 3);
+/// assert_eq!(fmt.alignment(), 16);
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PakFormat {
+    magic: [u8; 8],
+    user_version: u16,
+    alignment: u32,
+}
+
+impl PakFormat {
+    /// Creates a format descriptor with a custom 8-byte magic header, `user_version = 1`, and
+    /// byte alignment `1`.
+    pub const fn new(magic: [u8; 8]) -> PakFormat {
+        PakFormat {
+            magic,
+            user_version: 1,
+            alignment: 1,
+        }
+    }
+
+    /// Sets the application-defined format version verified when opening an archive.
+    pub const fn with_user_version(mut self, version: u16) -> PakFormat {
+        self.user_version = version;
+        self
+    }
+
+    /// Sets the byte alignment for every entry payload offset (must be a power of two in
+    /// `1..=65536`, e.g. `1`, `16`, `64`, or `4096`).
+    ///
+    /// # Panics
+    /// Panics if `alignment` is `0`, greater than `65536`, or not a power of two.
+    pub fn with_alignment(mut self, alignment: u32) -> PakFormat {
+        assert!(
+            alignment >= 1 && alignment <= MAX_ALIGNMENT && alignment.is_power_of_two(),
+            "pak: alignment must be a power of two in 1..=65536 (got {alignment})"
+        );
+        self.alignment = alignment;
+        self
+    }
+
+    /// Returns the 8-byte archive magic signature.
+    pub const fn magic(&self) -> [u8; 8] {
+        self.magic
+    }
+
+    /// Returns the application-defined format version.
+    pub const fn user_version(&self) -> u16 {
+        self.user_version
+    }
+
+    /// Returns the payload alignment in bytes.
+    pub const fn alignment(&self) -> u32 {
+        self.alignment
+    }
+}
+
+impl Default for PakFormat {
+    fn default() -> PakFormat {
+        PakFormat::new(DEFAULT_MAGIC)
+    }
+}
+
+/// Position-dependent, seekable byte transform applied to stored payloads and the central
+/// directory index.
+///
+/// `offset` is the exact byte offset from the start of the `.pak` container (so every entry
+/// receives a unique keystream window and `Compression::Store` entries remain O(1)-seekable
+/// during streaming playback).
+pub trait Transform: Send + Sync {
+    /// Encodes `buf` in place for bytes written starting at container byte `offset`.
+    fn encode(&self, offset: u64, buf: &mut [u8]);
+
+    /// Decodes `buf` in place for bytes read starting at container byte `offset`.
+    fn decode(&self, offset: u64, buf: &mut [u8]);
+}
+
+/// Built-in, zero-dependency, seekable XOR keystream transform derived from an arbitrary key.
+///
+/// Uses a counter-mode SplitMix64 mixing function indexed by 8-byte block position so any byte
+/// range can be decoded in O(1) time after an arbitrary `Seek`.
+///
+/// > **Security note**: `XorTransform` is a lightweight obfuscation layer intended to prevent
+/// > casual inspection or plaintext string scanning of game asset packs—not a substitute for
+/// > authenticated cryptography. Applications requiring cryptographic confidentiality can
+/// > implement [`Transform`] with a CTR-mode cipher (such as AES-CTR or ChaCha20).
+///
+/// # Example
+/// ```fero
+/// use pak::{Transform, XorTransform};
+///
+/// let xform = XorTransform::new(b"starlight-secret");
+/// let mut data = b"hello streaming world".to_vec();
+/// xform.encode(4096, &mut data);
+/// assert_ne!(data.as_slice(), b"hello streaming world");
+/// xform.decode(4096, &mut data);
+/// assert_eq!(data.as_slice(), b"hello streaming world");
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct XorTransform {
+    seed: u64,
+}
+
+impl XorTransform {
+    /// Derives a deterministic 64-bit keystream seed from an arbitrary byte key.
+    pub fn new(key: &[u8]) -> XorTransform {
+        // FNV-1a 64-bit hash mixed through SplitMix64
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in key {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        XorTransform {
+            seed: splitmix64(h ^ (key.len() as u64)),
+        }
+    }
+
+    /// Constructs a transform directly from a 64-bit seed.
+    pub const fn from_seed(seed: u64) -> XorTransform {
+        XorTransform { seed }
+    }
+
+    /// Returns the derived 64-bit seed.
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    fn apply(&self, offset: u64, buf: &mut [u8]) {
+        let mut i = 0usize;
+        let mut cur = offset;
+        while i < buf.len() {
+            let block_idx = cur >> 3;
+            let lane = (cur & 7) as usize;
+            let ks = splitmix64(
+                self.seed
+                    .wrapping_add(block_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            )
+            .to_le_bytes();
+            let take = (8 - lane).min(buf.len() - i);
+            for k in 0..take {
+                buf[i + k] ^= ks[lane + k];
+            }
+            i += take;
+            cur += take as u64;
+        }
+    }
+}
+
+impl Transform for XorTransform {
+    fn encode(&self, offset: u64, buf: &mut [u8]) {
+        self.apply(offset, buf);
+    }
+
+    fn decode(&self, offset: u64, buf: &mut [u8]) {
+        self.apply(offset, buf);
+    }
+}
+
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Per-entry compression codec stored in a `.pak` archive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Compression {
+    /// Stored uncompressed as a contiguous byte range.
+    ///
+    /// Recommended for already-compressed media (such as QOA, FLAC, OGG, or PNG) because it
+    /// allows zero-copy, O(1)-seek streaming directly from the container file.
+    Store,
+    /// Compressed with raw DEFLATE (requires the `deflate` feature).
+    ///
+    /// Recommended for text, configs, localization tables, and raw RGBA pixel buffers.
+    Deflate,
+}
+
+impl Compression {
+    pub(crate) fn to_byte(self) -> u8 {
+        match self {
+            Compression::Store => COMP_STORE,
+            Compression::Deflate => COMP_DEFLATE,
+        }
+    }
+
+    pub(crate) fn from_byte(name: &str, raw: u8) -> Result<Compression> {
+        match raw {
+            COMP_STORE => Ok(Compression::Store),
+            COMP_DEFLATE => Ok(Compression::Deflate),
+            other => Err(Error::UnsupportedCompression {
+                name: name.to_string(),
+                method: other,
+            }),
+        }
+    }
+}
+
+/// Options controlling how an entry is encoded in a `.pak` archive.
+///
+/// Applications can attach custom `kind` (`u8`) and `flags` (`u16`) tags to distinguish asset
+/// categories (for example raw files vs. pre-decoded RGBA textures) without relying on filename
+/// extensions.
+///
+/// # Example
+/// ```fero
+/// use pak::{Compression, EntryOptions};
+///
+/// let audio_opts = EntryOptions::stored().with_kind(2).with_flags(0x01);
+/// assert_eq!(audio_opts.compression(), Compression::Store);
+/// assert_eq!(audio_opts.kind(), 2);
+/// assert_eq!(audio_opts.flags(), 0x01);
+/// ```
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EntryOptions {
+    compression: Compression,
+    kind: u8,
+    flags: u16,
+}
+
+impl EntryOptions {
+    /// Creates options for an uncompressed (`Compression::Store`) entry with `kind = 0` and
+    /// `flags = 0`.
+    pub fn stored() -> EntryOptions {
+        EntryOptions {
+            compression: Compression::Store,
+            kind: 0,
+            flags: 0,
+        }
+    }
+
+    /// Creates options for a DEFLATE-compressed (`Compression::Deflate`) entry with `kind = 0`
+    /// and `flags = 0`.
+    pub fn deflated() -> EntryOptions {
+        EntryOptions {
+            compression: Compression::Deflate,
+            kind: 0,
+            flags: 0,
+        }
+    }
+
+    /// Sets the compression method.
+    pub fn with_compression(mut self, compression: Compression) -> EntryOptions {
+        self.compression = compression;
+        self
+    }
+
+    /// Sets an application-defined 8-bit asset kind tag.
+    pub fn with_kind(mut self, kind: u8) -> EntryOptions {
+        self.kind = kind;
+        self
+    }
+
+    /// Sets application-defined 16-bit entry flags.
+    pub fn with_flags(mut self, flags: u16) -> EntryOptions {
+        self.flags = flags;
+        self
+    }
+
+    /// Returns the configured compression method.
+    pub fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    /// Returns the application-defined asset kind tag.
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// Returns the application-defined entry flags.
+    pub fn flags(&self) -> u16 {
+        self.flags
+    }
+}
+
+#[cfg(feature = "deflate")]
+fn default_entry_options() -> EntryOptions {
+    EntryOptions::deflated()
+}
+
+#[cfg(not(feature = "deflate"))]
+fn default_entry_options() -> EntryOptions {
+    EntryOptions::stored()
+}
+
+impl Default for EntryOptions {
+    fn default() -> EntryOptions {
+        default_entry_options()
+    }
+}
+
+/// Metadata for a single indexed entry inside a [`crate::PakArchive`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PakEntry {
+    pub(crate) path: String,
+    pub(crate) compression: Compression,
+    pub(crate) kind: u8,
+    pub(crate) flags: u16,
+    pub(crate) offset: u64,
+    pub(crate) stored_len: u64,
+    pub(crate) raw_len: u64,
+    pub(crate) crc32: u32,
+}
+
+impl PakEntry {
+    /// Normalized forward-slash archive path (for example `"audio/theme.qoa"`).
+    pub fn path(&self) -> &str {
+        self.path.as_str()
+    }
+
+    /// Compression method used to store this entry's payload.
+    pub fn compression(&self) -> Compression {
+        self.compression
+    }
+
+    /// Application-defined 8-bit asset kind tag.
+    pub fn kind(&self) -> u8 {
+        self.kind
+    }
+
+    /// Application-defined 16-bit entry flags.
+    pub fn flags(&self) -> u16 {
+        self.flags
+    }
+
+    /// Byte offset of the entry payload from the start of the `.pak` archive.
+    ///
+    /// For untransformed `Compression::Store` entries, `[offset, offset + stored_len)` is the
+    /// exact raw byte range on disk and can be passed directly to
+    /// `audio::SoundStream::from_file_range`.
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// Number of bytes occupied by the payload inside the `.pak` archive.
+    pub fn stored_len(&self) -> u64 {
+        self.stored_len
+    }
+
+    /// Uncompressed payload length in bytes.
+    pub fn raw_len(&self) -> u64 {
+        self.raw_len
+    }
+
+    /// IEEE CRC-32 checksum of the uncompressed payload.
+    pub fn crc32(&self) -> u32 {
+        self.crc32
+    }
+}
+
+/// Validates and normalizes an archive-relative entry path.
+///
+/// Rejects empty paths, leading/trailing slashes, empty segments (`//`), `.`, `..`, backslashes,
+/// NUL bytes, colon drive prefixes, and paths longer than `u16::MAX` bytes.
+pub(crate) fn validate_path(raw: &str) -> Result<String> {
+    if raw.len() > (u16::MAX as usize) {
+        return Err(Error::LimitExceeded(
+            format!(
+            "entry path length {} exceeds 65535 bytes",
+            raw.len()
+        ),
+        ));
+    }
+    if raw.is_empty()
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || raw.contains(':')
+    {
+        return Err(Error::UnsafePath(raw.to_string()));
+    }
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(Error::UnsafePath(raw.to_string()));
+        }
+    }
+    Ok(raw.to_string())
+}
+
+/// Normalizes a virtual directory query prefix (strips leading/trailing `/`).
+pub(crate) fn normalize_dir_prefix(dir: &str) -> &str {
+    dir.trim_matches('/')
+}

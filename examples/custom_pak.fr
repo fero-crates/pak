@@ -1,0 +1,79 @@
+//! End-to-end demonstration of defining a custom private game asset format with `PakFormat`,
+//! applying a seekable `XorTransform`, mounting a base + patch `PakSet`, and streaming audio
+//! via `Read + Seek`.
+
+use std::io::{Read, Seek, SeekFrom};
+
+use pak::{EntryOptions, PakArchive, PakFormat, PakSet, PakWriter, XorTransform};
+
+const KIND_CONFIG: u8 = 0;
+const KIND_RGBA_TEXTURE: u8 = 1;
+const KIND_AUDIO_STREAM: u8 = 2;
+
+fn main() {
+    let format = PakFormat::new([b'S', b'B', b'P', b'A', b'K', b'0', b'1', 0])
+        .with_user_version(1)
+        .with_alignment(16);
+    let cipher = XorTransform::new(b"starlight-demo-key");
+
+    // 1. Build base pack
+    let mut base_w = PakWriter::in_memory_with_format(format).with_transform(cipher);
+    base_w
+        .add_with_options(
+            "data/rules.json5",
+            b"{ wave_count: 100, tick_hz: 30 }",
+            EntryOptions::default().with_kind(KIND_CONFIG),
+        )
+        .unwrap();
+    base_w
+        .add_with_options(
+            "sprites/core.rgba",
+            &vec![255u8; 4 * 16 * 16],
+            EntryOptions::default().with_kind(KIND_RGBA_TEXTURE),
+        )
+        .unwrap();
+    base_w
+        .add_with_options(
+            "audio/theme.qoa",
+            b"qoaf_fake_stream_header_and_frames",
+            EntryOptions::stored().with_kind(KIND_AUDIO_STREAM),
+        )
+        .unwrap();
+    let base_bytes = base_w.finish_bytes().unwrap();
+
+    // 2. Build a small balance patch pack overriding one config entry
+    let mut patch_w = PakWriter::in_memory_with_format(format).with_transform(cipher);
+    patch_w
+        .add_with_options(
+            "data/rules.json5",
+            b"{ wave_count: 100, tick_hz: 30, endless: true }",
+            EntryOptions::default().with_kind(KIND_CONFIG),
+        )
+        .unwrap();
+    let patch_bytes = patch_w.finish_bytes().unwrap();
+
+    // 3. Mount base + patch in a PakSet
+    let mut set = PakSet::new();
+    set.mount(PakArchive::from_bytes_with_transform(base_bytes, format, cipher).unwrap());
+    set.mount(PakArchive::from_bytes_with_transform(patch_bytes, format, cipher).unwrap());
+
+    println!("Mounted {} archives, {} unique entries:", set.archive_count(), set.entries().len());
+    for e in set.entries() {
+        println!(
+            "  {} (kind={}, stored={}B, raw={}B, offset={})",
+            e.path(),
+            e.kind(),
+            e.stored_len(),
+            e.raw_len(),
+            e.offset()
+        );
+    }
+
+    println!("Resolved config: {}", set.read_string("data/rules.json5").unwrap());
+
+    let mut audio_stream = set.open_stream("audio/theme.qoa").unwrap();
+    audio_stream.seek(SeekFrom::Start(5)).unwrap();
+    let mut tail = String::new();
+    audio_stream.read_to_string(&mut tail).unwrap();
+    println!("Streamed transformed audio slice from offset 5: {}", tail);
+}

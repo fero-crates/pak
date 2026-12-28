@@ -1,0 +1,21 @@
+[package]
+name = "pak"
+version = "0.1.0"
+description = "Customizable binary asset pack (.pak) archive engine with private format headers, O(1) central directory lookup, seekable stream transforms, multi-pak overlays, and zero-copy streaming Read + Seek"
+license = "MIT"
+repository = "https://github.com/fero-crates/pak"
+authors = ["Fero Contributors"]
+categories = ["game-development", "encoding", "compression", "filesystem"]
+keywords = ["pak", "asset", "archive", "game", "streaming"]
+
+[dependencies]
+compress = { version = "0.2.2", default-features = false, optional = true }
+crc32 = "0.2.0"
+errors = "0.1"
+
+[features]
+default = ["deflate"]
+deflate = ["dep:compress"]
+
+[doc]
+all-features = true

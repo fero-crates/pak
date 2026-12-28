@@ -1,0 +1,1011 @@
+//! Indexed `.pak` archive reader, seekable streaming [`EntryReader`], and multi-pack overlay
+//! container [`PakSet`].
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{self, Cursor, Read, Seek, SeekFrom},
+    sync::Arc,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+
+#[cfg(feature = "deflate")]
+use compress::read::DeflateDecoder;
+
+use crate::{
+    error::{Error, Result},
+    format::{
+        CONTAINER_VERSION, Compression, HEADER_FLAG_TRANSFORMED, HEADER_SIZE, MAX_INDEX_SIZE,
+        MAX_PREALLOC, PakEntry, PakFormat, Transform, normalize_dir_prefix, validate_path,
+    },
+};
+
+#[cfg(not(target_arch = "wasm32"))]
+enum ArchiveSource {
+    File(PathBuf),
+    Memory(Arc<Vec<u8>>),
+}
+
+#[cfg(target_arch = "wasm32")]
+enum ArchiveSource {
+    Memory(Arc<Vec<u8>>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ArchiveSource {
+    fn open_store_reader(
+        &self,
+        entry: &PakEntry,
+        transform: Option<Arc<dyn Transform>>,
+    ) -> Result<EntryReaderInner> {
+        match self {
+            ArchiveSource::File(p) => {
+                let mut file = File::open(p)?;
+                file.seek(SeekFrom::Start(entry.offset))?;
+                Ok(EntryReaderInner::FileRange {
+                    file,
+                    base: entry.offset,
+                    len: entry.stored_len,
+                    pos: 0,
+                    transform,
+                })
+            }
+            ArchiveSource::Memory(buf) => Ok(EntryReaderInner::MemorySlice {
+                data: Arc::clone(buf),
+                base: entry.offset as usize,
+                len: entry.stored_len as usize,
+                pos: 0,
+                transform,
+            }),
+        }
+    }
+
+    fn read_stored(&self, entry: &PakEntry, stored_len: usize) -> Result<Vec<u8>> {
+        match self {
+            ArchiveSource::File(p) => {
+                let mut file = File::open(p)?;
+                file.seek(SeekFrom::Start(entry.offset))?;
+                let mut buf = Vec::with_capacity(stored_len.min(MAX_PREALLOC));
+                let mut taken = file.take(entry.stored_len);
+                taken.read_to_end(&mut buf)?;
+                if (buf.len() as u64) != entry.stored_len {
+                    return Err(Error::InvalidArchive(
+                        format!(
+                        "truncated payload for '{}': expected {} bytes, got {}",
+                        entry.path,
+                        entry.stored_len,
+                        buf.len()
+                    ),
+                    ));
+                }
+                Ok(buf)
+            }
+            ArchiveSource::Memory(buf) => read_memory_slice(buf, entry, stored_len),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ArchiveSource {
+    fn open_store_reader(
+        &self,
+        entry: &PakEntry,
+        transform: Option<Arc<dyn Transform>>,
+    ) -> Result<EntryReaderInner> {
+        let ArchiveSource::Memory(buf) = self;
+        Ok(EntryReaderInner::MemorySlice {
+            data: Arc::clone(buf),
+            base: entry.offset as usize,
+            len: entry.stored_len as usize,
+            pos: 0,
+            transform,
+        })
+    }
+
+    fn read_stored(&self, entry: &PakEntry, stored_len: usize) -> Result<Vec<u8>> {
+        let ArchiveSource::Memory(buf) = self;
+        read_memory_slice(buf, entry, stored_len)
+    }
+}
+
+fn read_memory_slice(buf: &[u8], entry: &PakEntry, stored_len: usize) -> Result<Vec<u8>> {
+    let start = entry.offset as usize;
+    let end = start
+        .checked_add(stored_len)
+        .ok_or_else(|| Error::InvalidArchive(format!("offset overflow for '{}'", entry.path)))?;
+    if end > buf.len() {
+        return Err(Error::InvalidArchive(
+            format!(
+            "entry '{}' range {}..{} out of bounds (len={})",
+            entry.path,
+            start,
+            end,
+            buf.len()
+        ),
+        ));
+    }
+    Ok(buf[start..end].to_vec())
+}
+
+/// An indexed `.pak` archive supporting O(1) path lookup, virtual directory queries, full-entry
+/// reads, and streaming [`EntryReader`] handles.
+///
+/// Opening a disk archive with [`PakArchive::open`] reads only the 32-byte header and the
+/// trailing central directory index, keeping memory usage proportional to the number of entries
+/// rather than the total archive size.
+///
+/// `PakArchive` is `Send + Sync` and safe to share concurrently across threads without locking.
+pub struct PakArchive {
+    source: ArchiveSource,
+    format: PakFormat,
+    transform: Option<Arc<dyn Transform>>,
+    entries: Vec<PakEntry>,
+    by_path: HashMap<String, usize>,
+}
+
+impl PakArchive {
+    /// Opens a `.pak` archive on disk using [`PakFormat::default`], reading only its central
+    /// directory.
+    ///
+    /// # Example
+    /// ```fero,no_run
+    /// use pak::PakArchive;
+    ///
+    /// let archive = PakArchive::open("mods/base.pak").unwrap();
+    /// let config = archive.read_string("data/buildings.json5").unwrap();
+    /// ```
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open<P: AsRef<Path>>(path: P) -> Result<PakArchive> {
+        PakArchive::open_inner(path.as_ref(), PakFormat::default(), None)
+    }
+
+    /// Opens a `.pak` archive on disk verifying a custom [`PakFormat`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_format<P: AsRef<Path>>(path: P, format: PakFormat) -> Result<PakArchive> {
+        PakArchive::open_inner(path.as_ref(), format, None)
+    }
+
+    /// Opens a transformed `.pak` archive on disk verifying a custom [`PakFormat`] and decoding
+    /// entries on the fly with `transform`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_transform<P: AsRef<Path>, T: Transform + 'static>(
+        path: P,
+        format: PakFormat,
+        transform: T,
+    ) -> Result<PakArchive> {
+        let xf: Arc<dyn Transform> = Arc::new(transform);
+        PakArchive::open_inner(path.as_ref(), format, Some(xf))
+    }
+
+    /// Opens a transformed `.pak` archive on disk using a shared [`Transform`] handle.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_with_shared_transform<P: AsRef<Path>>(
+        path: P,
+        format: PakFormat,
+        transform: Arc<dyn Transform>,
+    ) -> Result<PakArchive> {
+        PakArchive::open_inner(path.as_ref(), format, Some(transform))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_inner(
+        path: &Path,
+        format: PakFormat,
+        transform: Option<Arc<dyn Transform>>,
+    ) -> Result<PakArchive> {
+        let path_buf = path.to_path_buf();
+        let mut file = File::open(&path_buf)?;
+        let file_len = file.seek(SeekFrom::End(0))?;
+        let (index_offset, index_bytes) =
+            read_index_from_seekable(&mut file, file_len, format, transform.as_deref())?;
+        let (entries, by_path) = parse_index(&index_bytes, index_offset)?;
+        Ok(PakArchive {
+            source: ArchiveSource::File(path_buf),
+            format,
+            transform,
+            entries,
+            by_path,
+        })
+    }
+
+    /// Opens an in-memory `.pak` archive using [`PakFormat::default`].
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<PakArchive> {
+        PakArchive::from_bytes_inner(bytes, PakFormat::default(), None)
+    }
+
+    /// Opens an in-memory `.pak` archive verifying a custom [`PakFormat`].
+    pub fn from_bytes_with_format(bytes: Vec<u8>, format: PakFormat) -> Result<PakArchive> {
+        PakArchive::from_bytes_inner(bytes, format, None)
+    }
+
+    /// Opens an in-memory transformed `.pak` archive verifying a custom [`PakFormat`].
+    pub fn from_bytes_with_transform<T: Transform + 'static>(
+        bytes: Vec<u8>,
+        format: PakFormat,
+        transform: T,
+    ) -> Result<PakArchive> {
+        let xf: Arc<dyn Transform> = Arc::new(transform);
+        PakArchive::from_bytes_inner(bytes, format, Some(xf))
+    }
+
+    /// Opens an in-memory transformed `.pak` archive using a shared [`Transform`] handle.
+    pub fn from_bytes_with_shared_transform(
+        bytes: Vec<u8>,
+        format: PakFormat,
+        transform: Arc<dyn Transform>,
+    ) -> Result<PakArchive> {
+        PakArchive::from_bytes_inner(bytes, format, Some(transform))
+    }
+
+    fn from_bytes_inner(
+        bytes: Vec<u8>,
+        format: PakFormat,
+        transform: Option<Arc<dyn Transform>>,
+    ) -> Result<PakArchive> {
+        let total_len = bytes.len() as u64;
+        let mut cur = Cursor::new(bytes.as_slice());
+        let (index_offset, index_bytes) =
+            read_index_from_seekable(&mut cur, total_len, format, transform.as_deref())?;
+        let (entries, by_path) = parse_index(&index_bytes, index_offset)?;
+        Ok(PakArchive {
+            source: ArchiveSource::Memory(Arc::new(bytes)),
+            format,
+            transform,
+            entries,
+            by_path,
+        })
+    }
+
+    /// Returns the [`PakFormat`] verified when this archive was opened.
+    pub fn format(&self) -> PakFormat {
+        self.format
+    }
+
+    /// Returns `true` if this archive was opened with a stream [`Transform`].
+    pub fn is_transformed(&self) -> bool {
+        self.transform.is_some()
+    }
+
+    /// Returns the total number of entries in the archive.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the archive contains no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns `true` if an entry with `path` exists in the archive (O(1)).
+    pub fn contains(&self, path: &str) -> bool {
+        self.by_path.contains_key(path)
+    }
+
+    /// Looks up entry metadata by normalized archive path in O(1) time.
+    pub fn entry(&self, path: &str) -> Option<&PakEntry> {
+        self.by_path.get(path).map(|&idx| &self.entries[idx])
+    }
+
+    /// Returns all entries in deterministic lexicographical path order.
+    pub fn entries(&self) -> &[PakEntry] {
+        &self.entries
+    }
+
+    /// Returns all entries nested anywhere under virtual directory `dir` (recursively).
+    ///
+    /// Passing `""` or `"/"` returns all entries in the archive. Leading and trailing slashes
+    /// on `dir` are ignored.
+    pub fn entries_in(&self, dir: &str) -> Vec<&PakEntry> {
+        let prefix = normalize_dir_prefix(dir);
+        if prefix.is_empty() {
+            return self.entries.iter().collect();
+        }
+        let needle = format!("{prefix}/");
+        self.entries
+            .iter()
+            .filter(|e| e.path.starts_with(needle.as_str()))
+            .collect()
+    }
+
+    /// Returns only the direct child files inside virtual directory `dir` (excluding entries in
+    /// deeper subdirectories).
+    pub fn direct_entries_in(&self, dir: &str) -> Vec<&PakEntry> {
+        let prefix = normalize_dir_prefix(dir);
+        if prefix.is_empty() {
+            return self
+                .entries
+                .iter()
+                .filter(|e| !e.path.contains('/'))
+                .collect();
+        }
+        let needle = format!("{prefix}/");
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.path
+                    .strip_prefix(needle.as_str())
+                    .map_or(false, |rest| !rest.contains('/'))
+            })
+            .collect()
+    }
+
+    /// Returns the filesystem path if this archive was opened from disk, or `None` for in-memory
+    /// archives.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn file_path(&self) -> Option<&Path> {
+        match &self.source {
+            ArchiveSource::File(p) => Some(p.as_path()),
+            ArchiveSource::Memory(_) => None,
+        }
+    }
+
+    /// Reads, decodes any transform, decompresses (if needed), and CRC-32 verifies `path`.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let entry = self
+            .entry(path)
+            .ok_or_else(|| Error::EntryNotFound(path.to_string()))?;
+        self.read_entry(entry)
+    }
+
+    /// Reads and verifies the entry at `path` as a UTF-8 `String`.
+    pub fn read_string(&self, path: &str) -> Result<String> {
+        let bytes = self.read(path)?;
+        String::from_utf8(bytes).map_err(|e| {
+            Error::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("entry '{path}' is not valid UTF-8: {e}"),
+            ))
+        })
+    }
+
+    /// Reads, decodes any transform, decompresses (if needed), and CRC-32 verifies `entry`.
+    pub fn read_entry(&self, entry: &PakEntry) -> Result<Vec<u8>> {
+        let mut stored = self.read_stored_bytes(entry)?;
+        if let Some(ref xf) = self.transform {
+            xf.decode(entry.offset, &mut stored);
+        }
+        let raw = match entry.compression {
+            Compression::Store => stored,
+            Compression::Deflate => inflate_bytes_checked(entry, &stored)?,
+        };
+        if (raw.len() as u64) != entry.raw_len {
+            return Err(Error::SizeMismatch {
+                name: entry.path.clone(),
+                expected: entry.raw_len,
+                actual: raw.len() as u64,
+            });
+        }
+        let actual_crc = crc32::hash(&raw);
+        if actual_crc != entry.crc32 {
+            return Err(Error::CrcMismatch {
+                name: entry.path.clone(),
+                expected: entry.crc32,
+                actual: actual_crc,
+            });
+        }
+        Ok(raw)
+    }
+
+    /// Opens a seekable stream ([`EntryReader`], implementing `Read + Seek + Send`) for `path`.
+    ///
+    /// - For `Compression::Store` entries backed by disk, returns a zero-copy bounded file slice
+    ///   (`File` restricted to `[offset, offset + len)`) that decodes any configured [`Transform`]
+    ///   on the fly—suitable for passing directly to `audio::SoundStream::from_reader`.
+    /// - For `Compression::Store` entries backed by memory, returns a zero-copy slice over the
+    ///   shared `Arc<Vec<u8>>`.
+    /// - For `Compression::Deflate` entries, decompresses and verifies the entry into a seekable
+    ///   in-memory cursor so callers get uniform `Read + Seek` semantics.
+    pub fn open_stream(&self, path: &str) -> Result<EntryReader> {
+        let entry = self
+            .entry(path)
+            .ok_or_else(|| Error::EntryNotFound(path.to_string()))?;
+        self.open_entry_stream(entry)
+    }
+
+    /// Opens a seekable stream ([`EntryReader`]) for a previously looked-up [`PakEntry`].
+    pub fn open_entry_stream(&self, entry: &PakEntry) -> Result<EntryReader> {
+        let inner = match entry.compression {
+            Compression::Store => self
+                .source
+                .open_store_reader(entry, self.transform.clone())?,
+            Compression::Deflate => {
+                let raw = self.read_entry(entry)?;
+                EntryReaderInner::Owned(Cursor::new(raw))
+            }
+        };
+        Ok(EntryReader {
+            entry: entry.clone(),
+            inner,
+        })
+    }
+
+    /// Reads and verifies the size and CRC-32 checksum of every entry in the archive.
+    pub fn verify_all(&self) -> Result<()> {
+        for entry in &self.entries {
+            let _ = self.read_entry(entry)?;
+        }
+        Ok(())
+    }
+
+    fn read_stored_bytes(&self, entry: &PakEntry) -> Result<Vec<u8>> {
+        let stored_len = usize::try_from(entry.stored_len).map_err(|_| {
+            Error::LimitExceeded(
+                format!(
+                "entry '{}' stored size {} exceeds addressable memory",
+                entry.path, entry.stored_len
+            ),
+            )
+        })?;
+        self.source.read_stored(entry, stored_len)
+    }
+}
+
+/// Priority-ordered stack of mounted [`PakArchive`] layers (e.g., `base.pak` -> `dlc.pak` ->
+/// `patch.pak`).
+///
+/// Later-mounted archives take higher priority and transparently override entries with the same
+/// path from earlier layers.
+///
+/// # Example
+/// ```fero
+/// use pak::{PakArchive, PakSet, PakWriter};
+///
+/// let mut base_w = PakWriter::in_memory();
+/// base_w
+///     .add_bytes("data/balance.json5", b"{ hp: 100 }")
+///     .unwrap();
+/// base_w
+///     .add_bytes("data/items.json5", b"{ count: 10 }")
+///     .unwrap();
+///
+/// let mut patch_w = PakWriter::in_memory();
+/// patch_w
+///     .add_bytes("data/balance.json5", b"{ hp: 150 }")
+///     .unwrap();
+///
+/// let mut set = PakSet::new();
+/// set.mount(PakArchive::from_bytes(base_w.finish_bytes().unwrap()).unwrap());
+/// set.mount(PakArchive::from_bytes(patch_w.finish_bytes().unwrap()).unwrap());
+///
+/// assert_eq!(set.read_string("data/balance.json5").unwrap(), "{ hp: 150 }");
+/// assert_eq!(set.read_string("data/items.json5").unwrap(), "{ count: 10 }");
+/// ```
+#[derive(Default)]
+pub struct PakSet {
+    layers: Vec<Arc<PakArchive>>,
+}
+
+impl PakSet {
+    /// Creates an empty overlay set.
+    pub fn new() -> PakSet {
+        PakSet { layers: Vec::new() }
+    }
+
+    /// Mounts a [`PakArchive`] as the new highest-priority layer.
+    pub fn mount(&mut self, archive: PakArchive) {
+        self.layers.push(Arc::new(archive));
+    }
+
+    /// Mounts a shared `Arc<PakArchive>` as the new highest-priority layer.
+    pub fn mount_shared(&mut self, archive: Arc<PakArchive>) {
+        self.layers.push(archive);
+    }
+
+    /// Returns the number of mounted archive layers.
+    pub fn archive_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Returns `true` if any mounted archive contains `path`.
+    pub fn contains(&self, path: &str) -> bool {
+        self.layers.iter().rev().any(|a| a.contains(path))
+    }
+
+    /// Resolves the highest-priority [`PakEntry`] for `path`.
+    pub fn entry(&self, path: &str) -> Option<&PakEntry> {
+        for layer in self.layers.iter().rev() {
+            if let Some(e) = layer.entry(path) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Reads `path` from the highest-priority mounted archive that contains it.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        for layer in self.layers.iter().rev() {
+            if let Some(e) = layer.entry(path) {
+                return layer.read_entry(e);
+            }
+        }
+        Err(Error::EntryNotFound(path.to_string()))
+    }
+
+    /// Reads `path` as a UTF-8 `String` from the highest-priority mounted archive.
+    pub fn read_string(&self, path: &str) -> Result<String> {
+        for layer in self.layers.iter().rev() {
+            if layer.contains(path) {
+                return layer.read_string(path);
+            }
+        }
+        Err(Error::EntryNotFound(path.to_string()))
+    }
+
+    /// Opens a streaming [`EntryReader`] from the highest-priority mounted archive containing
+    /// `path`.
+    pub fn open_stream(&self, path: &str) -> Result<EntryReader> {
+        for layer in self.layers.iter().rev() {
+            if let Some(e) = layer.entry(path) {
+                return layer.open_entry_stream(e);
+            }
+        }
+        Err(Error::EntryNotFound(path.to_string()))
+    }
+
+    /// Returns all unique entries across all mounted layers in deterministic path order, keeping
+    /// the highest-priority version of each path.
+    pub fn entries(&self) -> Vec<&PakEntry> {
+        let mut merged: BTreeMap<&str, &PakEntry> = BTreeMap::new();
+        for layer in &self.layers {
+            for e in layer.entries() {
+                merged.insert(e.path(), e);
+            }
+        }
+        merged.into_values().collect()
+    }
+
+    /// Returns all unique entries nested under virtual directory `dir` (recursively), resolved by
+    /// layer priority.
+    pub fn entries_in(&self, dir: &str) -> Vec<&PakEntry> {
+        let mut merged: BTreeMap<&str, &PakEntry> = BTreeMap::new();
+        for layer in &self.layers {
+            for e in layer.entries_in(dir) {
+                merged.insert(e.path(), e);
+            }
+        }
+        merged.into_values().collect()
+    }
+
+    /// Returns all unique direct child entries inside virtual directory `dir`, resolved by layer
+    /// priority.
+    pub fn direct_entries_in(&self, dir: &str) -> Vec<&PakEntry> {
+        let mut merged: BTreeMap<&str, &PakEntry> = BTreeMap::new();
+        for layer in &self.layers {
+            for e in layer.direct_entries_in(dir) {
+                merged.insert(e.path(), e);
+            }
+        }
+        merged.into_values().collect()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum EntryReaderInner {
+    FileRange {
+        file: File,
+        base: u64,
+        len: u64,
+        pos: u64,
+        transform: Option<Arc<dyn Transform>>,
+    },
+    MemorySlice {
+        data: Arc<Vec<u8>>,
+        base: usize,
+        len: usize,
+        pos: usize,
+        transform: Option<Arc<dyn Transform>>,
+    },
+    Owned(Cursor<Vec<u8>>),
+}
+
+#[cfg(target_arch = "wasm32")]
+enum EntryReaderInner {
+    MemorySlice {
+        data: Arc<Vec<u8>>,
+        base: usize,
+        len: usize,
+        pos: usize,
+        transform: Option<Arc<dyn Transform>>,
+    },
+    Owned(Cursor<Vec<u8>>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl EntryReaderInner {
+    fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            EntryReaderInner::FileRange {
+                file,
+                base,
+                len,
+                pos,
+                transform,
+            } => {
+                if *pos >= *len || buf.is_empty() {
+                    return Ok(0);
+                }
+                let avail = ((*len - *pos) as usize).min(buf.len());
+                let n = file.read(&mut buf[..avail])?;
+                if let Some(xf) = transform {
+                    xf.decode(*base + *pos, &mut buf[..n]);
+                }
+                *pos += n as u64;
+                Ok(n)
+            }
+            EntryReaderInner::MemorySlice {
+                data,
+                base,
+                len,
+                pos,
+                transform,
+            } => read_mem_cursor(data, *base, *len, pos, transform.as_deref(), buf),
+            EntryReaderInner::Owned(cur) => cur.read(buf),
+        }
+    }
+
+    fn seek_pos(&mut self, style: SeekFrom) -> io::Result<u64> {
+        match self {
+            EntryReaderInner::FileRange {
+                file,
+                base,
+                len,
+                pos,
+                ..
+            } => {
+                let target = resolve_seek(*pos, *len, style)?;
+                let clamped = target.min(*len);
+                file.seek(SeekFrom::Start(*base + clamped))?;
+                *pos = clamped;
+                Ok(clamped)
+            }
+            EntryReaderInner::MemorySlice { len, pos, .. } => {
+                let target = resolve_seek(*pos as u64, *len as u64, style)?;
+                let clamped = target.min(*len as u64) as usize;
+                *pos = clamped;
+                Ok(clamped as u64)
+            }
+            EntryReaderInner::Owned(cur) => cur.seek(style),
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl EntryReaderInner {
+    fn read_bytes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            EntryReaderInner::MemorySlice {
+                data,
+                base,
+                len,
+                pos,
+                transform,
+            } => read_mem_cursor(data, *base, *len, pos, transform.as_deref(), buf),
+            EntryReaderInner::Owned(cur) => cur.read(buf),
+        }
+    }
+
+    fn seek_pos(&mut self, style: SeekFrom) -> io::Result<u64> {
+        match self {
+            EntryReaderInner::MemorySlice { len, pos, .. } => {
+                let target = resolve_seek(*pos as u64, *len as u64, style)?;
+                let clamped = target.min(*len as u64) as usize;
+                *pos = clamped;
+                Ok(clamped as u64)
+            }
+            EntryReaderInner::Owned(cur) => cur.seek(style),
+        }
+    }
+}
+
+fn read_mem_cursor(
+    data: &[u8],
+    base: usize,
+    len: usize,
+    pos: &mut usize,
+    transform: Option<&dyn Transform>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    if *pos >= len || buf.is_empty() {
+        return Ok(0);
+    }
+    let avail = (len - *pos).min(buf.len());
+    let start = base + *pos;
+    buf[..avail].copy_from_slice(&data[start..(start + avail)]);
+    if let Some(xf) = transform {
+        xf.decode(start as u64, &mut buf[..avail]);
+    }
+    *pos += avail;
+    Ok(avail)
+}
+
+/// A bounded, seekable reader (`Read + Seek + Send`) for a single entry inside a [`PakArchive`].
+pub struct EntryReader {
+    entry: PakEntry,
+    inner: EntryReaderInner,
+}
+
+impl EntryReader {
+    /// Returns metadata for the entry being streamed.
+    pub fn entry(&self) -> &PakEntry {
+        &self.entry
+    }
+
+    /// Returns the total uncompressed byte length of this stream.
+    pub fn len(&self) -> u64 {
+        self.entry.raw_len
+    }
+
+    /// Returns `true` if this entry is zero bytes long.
+    pub fn is_empty(&self) -> bool {
+        self.entry.raw_len == 0
+    }
+}
+
+impl Read for EntryReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read_bytes(buf)
+    }
+}
+
+impl Seek for EntryReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        self.inner.seek_pos(style)
+    }
+}
+
+fn resolve_seek(cur: u64, len: u64, style: SeekFrom) -> io::Result<u64> {
+    let signed: i128 = match style {
+        SeekFrom::Start(n) => n as i128,
+        SeekFrom::End(delta) => (len as i128) + (delta as i128),
+        SeekFrom::Current(delta) => (cur as i128) + (delta as i128),
+    };
+    if signed < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid seek to a negative position",
+        ));
+    }
+    Ok(signed as u64)
+}
+
+fn read_index_from_seekable<R: Read + Seek>(
+    reader: &mut R,
+    total_len: u64,
+    format: PakFormat,
+    transform: Option<&dyn Transform>,
+) -> Result<(u64, Vec<u8>)> {
+    if total_len < HEADER_SIZE {
+        return Err(Error::InvalidArchive(
+            "file smaller than 32-byte header".to_string(),
+        ));
+    }
+    reader.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; 32];
+    reader.read_exact(&mut header)?;
+    if header[..8] != format.magic() {
+        return Err(Error::InvalidMagic);
+    }
+    let container_ver = u16::from_le_bytes([header[8], header[9]]);
+    if container_ver != CONTAINER_VERSION {
+        return Err(Error::InvalidArchive(
+            format!(
+            "unsupported container version {container_ver} (expected {CONTAINER_VERSION})"
+        ),
+        ));
+    }
+    let user_ver = u16::from_le_bytes([header[10], header[11]]);
+    if user_ver != format.user_version() {
+        return Err(Error::VersionMismatch {
+            expected: format.user_version(),
+            actual: user_ver,
+        });
+    }
+    let header_flags = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+    let is_transformed = (header_flags & HEADER_FLAG_TRANSFORMED) != 0;
+    if is_transformed != transform.is_some() {
+        return Err(Error::TransformMismatch {
+            expected: is_transformed,
+        });
+    }
+    let index_offset = u64::from_le_bytes([
+        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+        header[23],
+    ]);
+    let index_size = u64::from_le_bytes([
+        header[24], header[25], header[26], header[27], header[28], header[29], header[30],
+        header[31],
+    ]);
+    if index_offset < HEADER_SIZE || index_size < 12 {
+        return Err(Error::InvalidArchive(
+            "invalid central directory offset or size".to_string(),
+        ));
+    }
+    if index_size > MAX_INDEX_SIZE {
+        return Err(Error::LimitExceeded(
+            format!(
+            "central directory size {} exceeds {} byte safety cap",
+            index_size, MAX_INDEX_SIZE
+        ),
+        ));
+    }
+    let index_end = index_offset
+        .checked_add(index_size)
+        .ok_or_else(|| Error::InvalidArchive("central directory offset overflow".to_string()))?;
+    if index_end > total_len {
+        return Err(Error::InvalidArchive(
+            format!(
+            "central directory {}..{} exceeds archive size {}",
+            index_offset, index_end, total_len
+        ),
+        ));
+    }
+    reader.seek(SeekFrom::Start(index_offset))?;
+    let mut index_bytes = vec![0u8; index_size as usize];
+    reader.read_exact(&mut index_bytes)?;
+    if let Some(xf) = transform {
+        xf.decode(index_offset, &mut index_bytes);
+    }
+    Ok((index_offset, index_bytes))
+}
+
+fn parse_index(data: &[u8], payload_limit: u64) -> Result<(Vec<PakEntry>, HashMap<String, usize>)> {
+    if data.len() < 12 {
+        return Err(Error::InvalidArchive(
+            "truncated central directory".to_string(),
+        ));
+    }
+    let body_len = data.len() - 4;
+    let expected_crc = u32::from_le_bytes([
+        data[body_len],
+        data[body_len + 1],
+        data[body_len + 2],
+        data[body_len + 3],
+    ]);
+    let actual_crc = crc32::hash(&data[..body_len]);
+    if actual_crc != expected_crc {
+        return Err(Error::CrcMismatch {
+            name: "<index>".to_string(),
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+
+    let version = u16::from_le_bytes([data[0], data[1]]);
+    if version != CONTAINER_VERSION {
+        return Err(Error::InvalidArchive(
+            format!(
+            "unsupported central directory version {version} (expected {CONTAINER_VERSION})"
+        ),
+        ));
+    }
+    let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let mut pos = 8usize;
+    let mut entries = Vec::with_capacity(count.min(4096));
+    let mut by_path = HashMap::with_capacity(count.min(4096));
+
+    for _ in 0..count {
+        if pos + 2 > body_len {
+            return Err(Error::InvalidArchive(
+                "truncated entry path length in central directory".to_string(),
+            ));
+        }
+        let path_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2;
+        if pos + path_len + 32 > body_len {
+            return Err(Error::InvalidArchive(
+                "truncated entry record in central directory".to_string(),
+            ));
+        }
+        let path_str = std::str::from_utf8(&data[pos..(pos + path_len)])
+            .map_err(|_| Error::InvalidArchive("entry path is not valid UTF-8".to_string()))?;
+        let path = validate_path(path_str)?;
+        pos += path_len;
+
+        let comp_byte = data[pos];
+        let kind = data[pos + 1];
+        let flags = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
+        let offset = u64::from_le_bytes([
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+            data[pos + 8],
+            data[pos + 9],
+            data[pos + 10],
+            data[pos + 11],
+        ]);
+        let stored_len = u64::from_le_bytes([
+            data[pos + 12],
+            data[pos + 13],
+            data[pos + 14],
+            data[pos + 15],
+            data[pos + 16],
+            data[pos + 17],
+            data[pos + 18],
+            data[pos + 19],
+        ]);
+        let raw_len = u64::from_le_bytes([
+            data[pos + 20],
+            data[pos + 21],
+            data[pos + 22],
+            data[pos + 23],
+            data[pos + 24],
+            data[pos + 25],
+            data[pos + 26],
+            data[pos + 27],
+        ]);
+        let crc = u32::from_le_bytes([
+            data[pos + 28],
+            data[pos + 29],
+            data[pos + 30],
+            data[pos + 31],
+        ]);
+        pos += 32;
+
+        let compression = Compression::from_byte(&path, comp_byte)?;
+        if compression == Compression::Store && stored_len != raw_len {
+            return Err(Error::InvalidArchive(
+                format!(
+                "stored entry '{path}' has mismatched stored_len ({stored_len}) and raw_len ({raw_len})"
+            ),
+            ));
+        }
+        let Some(end) = offset.checked_add(stored_len) else {
+            return Err(Error::InvalidArchive(
+                format!(
+                "payload offset overflow for '{path}'"
+            ),
+            ));
+        };
+        if offset < HEADER_SIZE || end > payload_limit {
+            return Err(Error::InvalidArchive(
+                format!(
+                "entry '{path}' range {offset}..{end} outside payload region {HEADER_SIZE}..{payload_limit}"
+            ),
+            ));
+        }
+        let idx = entries.len();
+        if by_path.insert(path.clone(), idx).is_some() {
+            return Err(Error::DuplicateEntry(path));
+        }
+        entries.push(PakEntry {
+            path,
+            compression,
+            kind,
+            flags,
+            offset,
+            stored_len,
+            raw_len,
+            crc32: crc,
+        });
+    }
+
+    if pos != body_len {
+        return Err(Error::InvalidArchive(
+            "unexpected trailing bytes in central directory".to_string(),
+        ));
+    }
+
+    Ok((entries, by_path))
+}
+
+#[cfg(feature = "deflate")]
+fn inflate_bytes_checked(entry: &PakEntry, stored: &[u8]) -> Result<Vec<u8>> {
+    let limit = entry.raw_len.saturating_add(1);
+    let mut dec = DeflateDecoder::new(stored).take(limit);
+    let cap = (entry.raw_len as usize).min(MAX_PREALLOC);
+    let mut raw = Vec::with_capacity(cap);
+    dec.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
+#[cfg(not(feature = "deflate"))]
+fn inflate_bytes_checked(entry: &PakEntry, _stored: &[u8]) -> Result<Vec<u8>> {
+    Err(Error::UnsupportedCompression {
+        name: entry.path.clone(),
+        method: crate::format::COMP_DEFLATE,
+    })
+}

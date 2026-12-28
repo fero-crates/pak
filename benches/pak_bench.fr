@@ -1,0 +1,85 @@
+use std::bench::{Bencher, black_box};
+
+use pak::{EntryOptions, PakArchive, PakFormat, PakWriter, XorTransform};
+
+fn make_assets() -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let cfg_line = b"{ id: 'turret_gauss', hp: 180, dmg: 22, range: 11.5 }\n";
+    for i in 0..16usize {
+        let mut body = Vec::with_capacity(4096);
+        while body.len() < 4096 {
+            body.extend_from_slice(cfg_line);
+        }
+        body.truncate(4096);
+        out.push((format!("data/table_{i:02}.json5"), body));
+    }
+    out
+}
+
+fn build_pak(assets: &[(String, Vec<u8>)], transformed: bool) -> Vec<u8> {
+    let fmt = PakFormat::default().with_alignment(16);
+    let mut w = if transformed {
+        PakWriter::in_memory_with_format(fmt).with_transform(XorTransform::new(b"bench-key"))
+    } else {
+        PakWriter::in_memory_with_format(fmt)
+    };
+    for (name, body) in assets {
+        w.add_bytes(name, body).unwrap();
+    }
+    w.add_with_options(
+        "audio/bgm.qoa",
+        &vec![0xABu8; 64 * 1024],
+        EntryOptions::stored(),
+    )
+    .unwrap();
+    w.finish_bytes().unwrap()
+}
+
+#[bench]
+fn pak_write_16x4k_plus_64k_store(b: &mut Bencher) {
+    let assets = make_assets();
+    let audio = vec![0xABu8; 64 * 1024];
+    let total: usize = assets.iter().map(|(_, d)| d.len()).sum::<usize>() + audio.len();
+    b.set_bytes(total as u64);
+    b.iter(|| {
+        let mut w = PakWriter::in_memory();
+        for (name, body) in &assets {
+            w.add_bytes(black_box(name.as_str()), black_box(body.as_slice()))
+                .unwrap();
+        }
+        w.add_with_options("audio/bgm.qoa", black_box(&audio), EntryOptions::stored())
+            .unwrap();
+        let bytes = w.finish_bytes().unwrap();
+        black_box(bytes.len())
+    });
+}
+
+#[bench]
+fn pak_open_central_directory(b: &mut Bencher) {
+    let assets = make_assets();
+    let bytes = build_pak(&assets, false);
+    b.set_bytes(bytes.len() as u64);
+    b.iter(|| {
+        let archive = PakArchive::from_bytes(black_box(bytes.clone())).unwrap();
+        black_box(archive.len())
+    });
+}
+
+#[bench]
+fn pak_indexed_read_transformed_all(b: &mut Bencher) {
+    let assets = make_assets();
+    let fmt = PakFormat::default().with_alignment(16);
+    let xf = XorTransform::new(b"bench-key");
+    let bytes = build_pak(&assets, true);
+    let archive = PakArchive::from_bytes_with_transform(bytes, fmt, xf).unwrap();
+    let total: usize = assets.iter().map(|(_, d)| d.len()).sum();
+    b.set_bytes(total as u64);
+    b.iter(|| {
+        let mut sum = 0usize;
+        for (name, _) in &assets {
+            let raw = archive.read(black_box(name.as_str())).unwrap();
+            sum += raw.len();
+        }
+        black_box(sum)
+    });
+}

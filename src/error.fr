@@ -1,0 +1,83 @@
+//! Error types returned by [`crate::PakWriter`], [`crate::PakArchive`], and [`crate::PakSet`].
+
+use std::io;
+
+use errors::Error;
+
+/// Convenience result alias for `pak` operations.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Errors returned while creating, opening, reading, or verifying a `.pak` archive.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// An entry path failed safety validation (empty, absolute, `..`, `.`, backslash, NUL, or
+    /// drive prefix).
+    #[error("pak: unsafe entry path '{0}'")]
+    UnsafePath(String),
+    /// A writer or archive encountered two entries with the same normalized path.
+    #[error("pak: duplicate entry '{0}'")]
+    DuplicateEntry(String),
+    /// The archive header did not match the expected 8-byte magic signature.
+    #[error("pak: invalid archive magic")]
+    InvalidMagic,
+    /// The archive's application-defined `user_version` did not match the expected
+    /// [`crate::PakFormat`].
+    #[error("pak: format version mismatch (expected {expected}, got {actual})")]
+    VersionMismatch {
+        /// Expected application format version.
+        expected: u16,
+        /// Actual format version stored in the archive header.
+        actual: u16,
+    },
+    /// The archive was written with a stream [`crate::Transform`], but opened without one (or
+    /// vice versa).
+    #[error("pak: stream transform mismatch (archive expects transform={expected})")]
+    TransformMismatch {
+        /// Whether the archive header marks payloads and index as transformed.
+        expected: bool,
+    },
+    /// The input bytes do not form a valid or supported `.pak` archive.
+    #[error("pak: invalid archive: {0}")]
+    InvalidArchive(String),
+    /// No entry with the requested path exists in the archive or overlay set.
+    #[error("pak: entry '{0}' not found")]
+    EntryNotFound(String),
+    /// An entry requested or encoded a compression method that is unsupported or disabled at
+    /// compile time.
+    #[error("pak: unsupported compression method {method} for '{name}'")]
+    UnsupportedCompression {
+        /// Archive-relative entry path.
+        name: String,
+        /// Raw compression method tag from the entry header.
+        method: u8,
+    },
+    /// The decoded payload length did not match the entry's declared uncompressed size.
+    #[error("pak: size mismatch for '{name}' (expected {expected}, got {actual})")]
+    SizeMismatch {
+        /// Archive-relative entry path.
+        name: String,
+        /// Declared uncompressed byte length.
+        expected: u64,
+        /// Actual byte length read or decompressed.
+        actual: u64,
+    },
+    /// The payload or central directory failed IEEE CRC-32 verification.
+    #[error("pak: crc32 mismatch for '{name}' (expected {expected:#010x}, got {actual:#010x})")]
+    CrcMismatch {
+        /// Archive-relative entry path (or `<index>` for the central directory).
+        name: String,
+        /// Expected CRC-32 checksum recorded in the archive.
+        expected: u32,
+        /// Computed CRC-32 checksum.
+        actual: u32,
+    },
+    /// A structural archive limit was exceeded (e.g., entry path length or index size).
+    #[error("pak: limit exceeded: {0}")]
+    LimitExceeded(String),
+    /// An underlying I/O or UTF-8 decoding error occurred.
+    #[error("pak: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
+}
