@@ -219,3 +219,73 @@ fn deflate_returns_unsupported_when_feature_disabled() {
     let res = w.add_with_options("a.txt", b"hello", EntryOptions::deflated());
     assert!(matches!(res, Err(Error::UnsupportedCompression { .. })));
 }
+
+/// Gives some bytes, then an error.
+struct Failing(usize);
+
+impl Read for Failing {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.0 == 0 {
+            return Err(std::io::Error::other("disk gone"));
+        }
+        let n = self.0.min(buf.len());
+        buf[..n].fill(0x55);
+        self.0 -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn writer_goes_on_after_a_failed_entry() {
+    let fmt = PakFormat::default().with_alignment(16);
+    let mut w = PakWriter::in_memory_with_format(fmt);
+    w.add_stored("a", b"first").unwrap();
+    assert!(
+        w.add_reader("b", &mut Failing(50_000), EntryOptions::stored())
+            .is_err()
+    );
+    // The path is free again.
+    w.add_stored("b", b"second").unwrap();
+    w.add_stored("c", b"third").unwrap();
+    let bytes = w.finish_bytes().unwrap();
+    assert!(bytes.len() < 1000);
+    let archive = PakArchive::from_bytes_with_format(bytes, fmt).unwrap();
+    assert_eq!(archive.len(), 3);
+    assert_eq!(archive.read("a").unwrap(), b"first");
+    assert_eq!(archive.read("b").unwrap(), b"second");
+    assert_eq!(archive.read("c").unwrap(), b"third");
+}
+
+#[test]
+fn stream_of_an_entry_from_another_archive_is_an_error() {
+    let mut w = PakWriter::in_memory();
+    w.add_stored("pad", &[1; 9000]).unwrap();
+    w.add_stored("x", b"far away").unwrap();
+    let big = PakArchive::from_bytes(w.finish_bytes().unwrap()).unwrap();
+    let mut w = PakWriter::in_memory();
+    w.add_stored("x", b"near").unwrap();
+    let small = PakArchive::from_bytes(w.finish_bytes().unwrap()).unwrap();
+    assert!(small.open_entry_stream(big.entry("x").unwrap()).is_err());
+    assert!(small.read_entry(big.entry("x").unwrap()).is_err());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn stream_of_a_file_cut_while_reading_is_an_error() {
+    let path = std::env::temp_dir().join(format!("fero_pak_cut_{}.pak", std::process::id()));
+    let mut w = PakWriter::create(&path).unwrap();
+    w.add_stored("x", &[7; 1000]).unwrap();
+    let _ = w.finish().unwrap();
+    let archive = PakArchive::open(&path).unwrap();
+    let mut stream = archive.open_stream("x").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(500)
+        .unwrap();
+    let mut out = Vec::new();
+    assert!(stream.read_to_end(&mut out).is_err());
+    assert!(archive.open_stream("x").is_err());
+    let _ = std::fs::remove_file(&path);
+}

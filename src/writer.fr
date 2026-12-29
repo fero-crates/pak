@@ -16,7 +16,7 @@ use crate::{
     error::{Error, Result},
     format::{
         CONTAINER_VERSION, Compression, EntryOptions, HEADER_FLAG_TRANSFORMED, HEADER_SIZE,
-        PakEntry, PakFormat, Transform, validate_path,
+        MAX_INDEX_SIZE, PakEntry, PakFormat, Transform, validate_path,
     },
 };
 
@@ -49,6 +49,8 @@ pub struct PakWriter<W: Write + Seek> {
     cursor_rel: u64,
     entries: Vec<PakEntry>,
     seen: HashSet<String>,
+    // A failed entry could not be taken back.
+    broken: bool,
 }
 
 impl PakWriter<Cursor<Vec<u8>>> {
@@ -66,7 +68,11 @@ impl PakWriter<Cursor<Vec<u8>>> {
     /// Finalizes the archive and returns the complete `.pak` byte buffer.
     pub fn finish_bytes(self) -> Result<Vec<u8>> {
         let cursor = self.finish()?;
-        Ok(cursor.into_inner())
+        let len = cursor.position() as usize;
+        let mut bytes = cursor.into_inner();
+        // What an entry that failed has left behind the end
+        bytes.truncate(len);
+        Ok(bytes)
     }
 }
 
@@ -106,6 +112,7 @@ impl<W: Write + Seek> PakWriter<W> {
             cursor_rel: HEADER_SIZE,
             entries: Vec::new(),
             seen: HashSet::new(),
+            broken: false,
         })
     }
 
@@ -141,38 +148,14 @@ impl<W: Write + Seek> PakWriter<W> {
     /// Adds a byte slice using default compression (DEFLATE when the `deflate` feature is enabled
     /// and compression reduces size, otherwise `Compression::Store`).
     pub fn add_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
-        let normalized = validate_path(path)?;
-        if !self.seen.insert(normalized.clone()) {
-            return Err(Error::DuplicateEntry(normalized));
-        }
-
-        let crc = crc32::hash(data);
-        let raw_len = data.len() as u64;
-        self.pad_to_alignment()?;
-        let offset = self.cursor_rel;
-
-        let (comp, mut payload) = encode_auto(data)?;
-        if let Some(ref xf) = self.transform {
-            xf.encode(offset, &mut payload);
-        }
-        self.out.write_all(&payload)?;
-        let stored_len = payload.len() as u64;
-        self.cursor_rel = self
-            .cursor_rel
-            .checked_add(stored_len)
-            .ok_or_else(|| Error::LimitExceeded("archive byte offset overflow".to_string()))?;
-
-        self.entries.push(PakEntry {
-            path: normalized,
-            compression: comp,
-            kind: 0,
-            flags: 0,
-            offset,
-            stored_len,
-            raw_len,
-            crc32: crc,
-        });
-        Ok(())
+        self.add_entry(path, |w, _| {
+            let (comp, payload) = encode_auto(data)?;
+            w.write_payload(
+                payload,
+                data,
+                EntryOptions::default().with_compression(comp),
+            )
+        })
     }
 
     /// Adds an uncompressed (`Compression::Store`) byte slice with `kind = 0` and `flags = 0`.
@@ -187,42 +170,66 @@ impl<W: Write + Seek> PakWriter<W> {
         data: &[u8],
         options: EntryOptions,
     ) -> Result<()> {
+        self.add_entry(path, |w, name| {
+            let payload = match options.compression() {
+                Compression::Store => data.to_vec(),
+                Compression::Deflate => deflate_bytes_checked(name, data)?,
+            };
+            w.write_payload(payload, data, options)
+        })
+    }
+
+    /// Checks the path, and runs `write` for the payload and the entry. When it fails the writer
+    /// is as before: the next entry takes the place, and the path is free.
+    fn add_entry<F>(&mut self, path: &str, write: F) -> Result<()>
+    where
+        F: FnOnce(&mut PakWriter<W>, &str) -> Result<PakEntry>,
+    {
         let normalized = validate_path(path)?;
         if !self.seen.insert(normalized.clone()) {
             return Err(Error::DuplicateEntry(normalized));
         }
+        match write(&mut *self, &normalized) {
+            Ok(mut entry) => {
+                entry.path = normalized;
+                self.entries.push(entry);
+                Ok(())
+            }
+            Err(e) => {
+                self.seen.remove(&normalized);
+                let end = self.base_pos + self.cursor_rel;
+                self.broken |= self.out.seek(SeekFrom::Start(end)).is_err();
+                Err(e)
+            }
+        }
+    }
 
-        let crc = crc32::hash(data);
-        let raw_len = data.len() as u64;
+    fn write_payload(
+        &mut self,
+        mut payload: Vec<u8>,
+        data: &[u8],
+        options: EntryOptions,
+    ) -> Result<PakEntry> {
         self.pad_to_alignment()?;
         let offset = self.cursor_rel;
-
-        let mut payload = match options.compression() {
-            Compression::Store => data.to_vec(),
-            Compression::Deflate => deflate_bytes_checked(&normalized, data)?,
-        };
         if let Some(ref xf) = self.transform {
             xf.encode(offset, &mut payload);
         }
         self.out.write_all(&payload)?;
         let stored_len = payload.len() as u64;
-
-        self.cursor_rel = self
-            .cursor_rel
+        self.cursor_rel = offset
             .checked_add(stored_len)
             .ok_or_else(|| Error::LimitExceeded("archive byte offset overflow".to_string()))?;
-
-        self.entries.push(PakEntry {
-            path: normalized,
+        Ok(PakEntry {
+            path: String::new(),
             compression: options.compression(),
             kind: options.kind(),
             flags: options.flags(),
             offset,
             stored_len,
-            raw_len,
-            crc32: crc,
-        });
-        Ok(())
+            raw_len: data.len() as u64,
+            crc32: crc32::hash(data),
+        })
     }
 
     /// Streams an entry from any `std::io::Read` source into the archive.
@@ -237,46 +244,7 @@ impl<W: Write + Seek> PakWriter<W> {
         options: EntryOptions,
     ) -> Result<()> {
         match options.compression() {
-            Compression::Store => {
-                let normalized = validate_path(path)?;
-                if !self.seen.insert(normalized.clone()) {
-                    return Err(Error::DuplicateEntry(normalized));
-                }
-                self.pad_to_alignment()?;
-                let offset = self.cursor_rel;
-                let mut hasher = crc32::Hasher::new();
-                let mut total: u64 = 0;
-                let mut buf = [0u8; 16 * 1024];
-                loop {
-                    let n = reader.read(&mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    let chunk = &mut buf[..n];
-                    hasher.update(chunk);
-                    if let Some(ref xf) = self.transform {
-                        xf.encode(offset + total, chunk);
-                    }
-                    self.out.write_all(chunk)?;
-                    total = total
-                        .checked_add(n as u64)
-                        .ok_or_else(|| Error::LimitExceeded("entry size overflow".to_string()))?;
-                }
-                self.cursor_rel = self.cursor_rel.checked_add(total).ok_or_else(|| {
-                    Error::LimitExceeded("archive byte offset overflow".to_string())
-                })?;
-                self.entries.push(PakEntry {
-                    path: normalized,
-                    compression: Compression::Store,
-                    kind: options.kind(),
-                    flags: options.flags(),
-                    offset,
-                    stored_len: total,
-                    raw_len: total,
-                    crc32: hasher.finalize(),
-                });
-                Ok(())
-            }
+            Compression::Store => self.add_entry(path, |w, _| w.copy_stored(reader, options)),
             Compression::Deflate => {
                 let mut raw = Vec::new();
                 reader.read_to_end(&mut raw)?;
@@ -285,9 +253,50 @@ impl<W: Write + Seek> PakWriter<W> {
         }
     }
 
+    fn copy_stored<R: Read>(&mut self, reader: &mut R, options: EntryOptions) -> Result<PakEntry> {
+        self.pad_to_alignment()?;
+        let offset = self.cursor_rel;
+        let mut hasher = crc32::Hasher::new();
+        let mut total: u64 = 0;
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &mut buf[..n];
+            hasher.update(chunk);
+            if let Some(ref xf) = self.transform {
+                xf.encode(offset + total, chunk);
+            }
+            self.out.write_all(chunk)?;
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| Error::LimitExceeded("entry size overflow".to_string()))?;
+        }
+        self.cursor_rel = offset
+            .checked_add(total)
+            .ok_or_else(|| Error::LimitExceeded("archive byte offset overflow".to_string()))?;
+        Ok(PakEntry {
+            path: String::new(),
+            compression: Compression::Store,
+            kind: options.kind(),
+            flags: options.flags(),
+            offset,
+            stored_len: total,
+            raw_len: total,
+            crc32: hasher.finalize(),
+        })
+    }
+
     /// Writes the sorted central directory, patches the 32-byte header, flushes, and returns the
     /// underlying sink.
     pub fn finish(mut self) -> Result<W> {
+        if self.broken {
+            return Err(Error::Io(std::io::Error::other(
+                "pak: an entry failed, and the output cannot go back to where it began",
+            )));
+        }
         if self.entries.len() > (u32::MAX as usize) {
             return Err(Error::LimitExceeded(
                 "entry count exceeds u32::MAX".to_string(),
@@ -319,6 +328,11 @@ impl<W: Write + Seek> PakWriter<W> {
 
         let index_offset = self.cursor_rel;
         let index_size = index.len() as u64;
+        if index_size > MAX_INDEX_SIZE {
+            return Err(Error::LimitExceeded(
+                format!("central directory of {index_size} bytes, more than {MAX_INDEX_SIZE}"),
+            ));
+        }
         if let Some(ref xf) = self.transform {
             xf.encode(index_offset, &mut index);
         }

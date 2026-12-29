@@ -44,6 +44,7 @@ impl ArchiveSource {
         match self {
             ArchiveSource::File(p) => {
                 let mut file = File::open(p)?;
+                check_range(entry, file.metadata()?.len())?;
                 file.seek(SeekFrom::Start(entry.offset))?;
                 Ok(EntryReaderInner::FileRange {
                     file,
@@ -53,13 +54,16 @@ impl ArchiveSource {
                     transform,
                 })
             }
-            ArchiveSource::Memory(buf) => Ok(EntryReaderInner::MemorySlice {
-                data: Arc::clone(buf),
-                base: entry.offset as usize,
-                len: entry.stored_len as usize,
-                pos: 0,
-                transform,
-            }),
+            ArchiveSource::Memory(buf) => {
+                check_range(entry, buf.len() as u64)?;
+                Ok(EntryReaderInner::MemorySlice {
+                    data: Arc::clone(buf),
+                    base: entry.offset as usize,
+                    len: entry.stored_len as usize,
+                    pos: 0,
+                    transform,
+                })
+            }
         }
     }
 
@@ -96,6 +100,7 @@ impl ArchiveSource {
         transform: Option<Arc<dyn Transform>>,
     ) -> Result<EntryReaderInner> {
         let ArchiveSource::Memory(buf) = self;
+        check_range(entry, buf.len() as u64)?;
         Ok(EntryReaderInner::MemorySlice {
             data: Arc::clone(buf),
             base: entry.offset as usize,
@@ -111,22 +116,23 @@ impl ArchiveSource {
     }
 }
 
-fn read_memory_slice(buf: &[u8], entry: &PakEntry, stored_len: usize) -> Result<Vec<u8>> {
-    let start = entry.offset as usize;
-    let end = start
-        .checked_add(stored_len)
-        .ok_or_else(|| Error::InvalidArchive(format!("offset overflow for '{}'", entry.path)))?;
-    if end > buf.len() {
-        return Err(Error::InvalidArchive(
+/// Checks that the entry, which may come from another archive, lies inside this one.
+fn check_range(entry: &PakEntry, total: u64) -> Result<()> {
+    match entry.offset.checked_add(entry.stored_len) {
+        Some(end) if end <= total => Ok(()),
+        _ => Err(Error::InvalidArchive(
             format!(
-            "entry '{}' range {}..{} out of bounds (len={})",
-            entry.path,
-            start,
-            end,
-            buf.len()
-        ),
-        ));
+                "entry '{}' of {} bytes at {} is not inside the archive of {total} bytes",
+                entry.path, entry.stored_len, entry.offset
+            ),
+        )),
     }
+}
+
+fn read_memory_slice(buf: &[u8], entry: &PakEntry, stored_len: usize) -> Result<Vec<u8>> {
+    check_range(entry, buf.len() as u64)?;
+    let start = entry.offset as usize;
+    let end = start + stored_len;
     Ok(buf[start..end].to_vec())
 }
 
@@ -398,6 +404,9 @@ impl PakArchive {
     ///   shared `Arc<Vec<u8>>`.
     /// - For `Compression::Deflate` entries, decompresses and verifies the entry into a seekable
     ///   in-memory cursor so callers get uniform `Read + Seek` semantics.
+    ///
+    /// The checksum of a `Compression::Store` entry is not checked while streaming; use
+    /// [`PakArchive::read`] or [`PakArchive::verify_all`] for that.
     pub fn open_stream(&self, path: &str) -> Result<EntryReader> {
         let entry = self
             .entry(path)
@@ -629,6 +638,12 @@ impl EntryReaderInner {
                 }
                 let avail = ((*len - *pos) as usize).min(buf.len());
                 let n = file.read(&mut buf[..avail])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "pak: the archive ends inside an entry",
+                    ));
+                }
                 if let Some(xf) = transform {
                     xf.decode(*base + *pos, &mut buf[..n]);
                 }
